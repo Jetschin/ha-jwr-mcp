@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0
+- Neue Option `extra_folders`: zusätzliche MyCloud-Ordner freigeben. Voreingestellt ist `/media/WDMycloud/Scans`, erreichbar als `Scans/…`.
+- Der Zusatzordner erscheint in `list_dir` und `search` der Wurzel; `move`/`copy` funktionieren zwischen Scans und JWR-Ablage (z. B. Scan nach `Bestand/00_Eingang` einsortieren).
+
 ## 1.1.2
 - Pfade mit Umlauten werden unabhängig von der Unicode-Schreibweise gefunden (NFD vom Mac vs. NFC vom Client). Vorher meldeten alle Werkzeuge „Nicht gefunden“, obwohl list_dir die Datei zeigte.
 

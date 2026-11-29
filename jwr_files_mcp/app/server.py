@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """JWR Dateien MCP – MCP-Server (Streamable HTTP, zustandslos) für einen
-einzigen freigegebenen Ordner auf der MyCloud.
+freigegebenen Ordner auf der MyCloud plus optionale Zusatzordner.
 
 Grundsätze
-- Zugriff ausschließlich unterhalb von ROOT (Option ``root``). Symlinks und
-  ``..`` werden über realpath aufgelöst und geprüft.
+- Zugriff ausschließlich unterhalb von ROOT (Option ``root``) und der
+  Zusatzordner (Option ``extra_folders``). Ein Zusatzordner erscheint als
+  virtueller Unterordner mit seinem Ordnernamen, z. B. ``Scans/...``.
+  Symlinks und ``..`` werden über realpath aufgelöst und geprüft.
 - Es gibt KEIN Löschen und KEIN Überschreiben. Erledigtes wird mit
   ``mark_done`` in einen Ordner ``_erledigt`` verschoben.
 - Anhängen (``append``) ist nur für Dateien mit Endung ``.part`` erlaubt
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import fnmatch
 import hashlib
 import hmac
@@ -37,7 +40,7 @@ from aiohttp import web
 sys.path.insert(0, os.path.dirname(__file__))
 import bootstrap  # noqa: E402
 
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 SERVER_NAME = "jwr-dateien"
 SUPPORTED_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 DONE_DIR = "_erledigt"
@@ -57,6 +60,8 @@ def load_options() -> dict:
     opts = json.loads(p.read_text()) if p.exists() else {}
     return {
         "root": opts.get("root", "/media/WDMycloud/JWR Immobilien GbR"),
+        "extra_folders": [str(x).strip() for x in
+                          (opts.get("extra_folders") or []) if str(x).strip()],
         "external_url": (opts.get("external_url") or "").rstrip("/"),
         "max_read_mb": int(opts.get("max_read_mb", 25)),
         "rotate_secret": bool(opts.get("rotate_secret", False)),
@@ -77,38 +82,76 @@ class ToolError(Exception):
     pass
 
 
+def _build_extras(paths: list[str]) -> dict[str, str]:
+    """Zusatzordner -> {virtueller Name: realer Pfad}. Name = letzter Pfadteil."""
+    out: dict[str, str] = {}
+    for p in paths:
+        real = os.path.realpath(p)
+        name = unicodedata.normalize("NFC", os.path.basename(real.rstrip("/")))
+        if not name or name in (".", "..", DONE_DIR) or real == ROOT:
+            LOG.warning("Zusatzordner ignoriert: %s", p)
+            continue
+        if any(_norm_key(name) == _norm_key(n) for n in out):
+            LOG.warning("Zusatzordner %s ignoriert: Name %r doppelt", p, name)
+            continue
+        out[name] = real
+    return out
+
+
+def _norm_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+EXTRAS = _build_extras(OPTS["extra_folders"])
+
+
 # --------------------------------------------------------------------------
 # Pfadprüfung
 # --------------------------------------------------------------------------
+# (Alias-Präfix, Ersatz) – Mac-/HA-Pfade werden auf relative Pfade abgebildet.
 ALIASES = [
-    "/Volumes/mycloud/JWR Immobilien GbR",
-    "/media/WDMycloud/JWR Immobilien GbR",
-    "JWR Immobilien GbR",
+    ("/Volumes/mycloud/JWR Immobilien GbR", ""),
+    ("/media/WDMycloud/JWR Immobilien GbR", ""),
+    ("JWR Immobilien GbR", ""),
 ]
+for _name, _real in EXTRAS.items():
+    ALIASES += [(_real, _name), (f"/Volumes/mycloud/{_name}", _name)]
+ALIASES.sort(key=lambda a: -len(a[0]))
+ALL_ROOTS = [ROOT, *EXTRAS.values()]
 
 
-def root_available() -> None:
-    if not os.path.isdir(ROOT):
+def root_available(base: str = ROOT) -> None:
+    if not os.path.isdir(base):
         raise ToolError(
-            f"Der freigegebene Ordner ist nicht erreichbar ({ROOT}). "
+            f"Der freigegebene Ordner ist nicht erreichbar ({base}). "
             "Ist die MyCloud eingeschaltet und in Home Assistant eingebunden?")
+
+
+def _split_extra(rel: str) -> tuple[str, str]:
+    """(Basisordner, Restpfad) zu einem relativen Pfad bestimmen."""
+    first, _, rest = rel.partition("/")
+    for name, real in EXTRAS.items():
+        if _norm_key(first) == _norm_key(name):
+            return real, rest
+    return ROOT, rel
 
 
 def resolve(rel: str | None, must_exist: bool = True) -> str:
     """Pfad (relativ zum Wurzelordner) sicher auflösen."""
-    root_available()
     rel = (rel or "").strip().replace("\\", "/")
     if "\x00" in rel:
         raise ToolError("Ungültiger Pfad.")
-    for a in ALIASES:
+    for a, repl in ALIASES:
         if rel == a or rel.startswith(a + "/"):
-            rel = rel[len(a):]
+            rel = repl + rel[len(a):]
             break
     rel = rel.lstrip("/")
-    full = os.path.realpath(os.path.join(ROOT, rel))
+    base, rel = _split_extra(rel)
+    root_available(base)
+    full = os.path.realpath(os.path.join(base, rel))
     if not os.path.exists(full):
-        full = os.path.realpath(_match_unicode(rel))
-    if os.path.commonpath([full, ROOT]) != ROOT:
+        full = os.path.realpath(_match_unicode(rel, base))
+    if os.path.commonpath([full, base]) != base:
         raise ToolError("Zugriff verweigert: Pfad liegt außerhalb des freigegebenen Ordners.")
     if must_exist and not os.path.exists(full):
         raise ToolError(f"Nicht gefunden: {display(full)}")
@@ -130,10 +173,10 @@ def _norm(name: str) -> str:
     return unicodedata.normalize("NFC", name)
 
 
-def _match_unicode(rel: str) -> str:
+def _match_unicode(rel: str, base: str = ROOT) -> str:
     """Pfad Ordner für Ordner auflösen und dabei die Unicode-Schreibweise
     ignorieren. Nicht vorhandene Restteile bleiben unverändert (für Ziele)."""
-    cur = ROOT
+    cur = base
     parts = [p for p in rel.split("/") if p not in ("", ".")]
     for i, part in enumerate(parts):
         cand = os.path.join(cur, part)
@@ -152,9 +195,35 @@ def _match_unicode(rel: str) -> str:
     return cur
 
 
+def _owner(full: str) -> tuple[str, str]:
+    """(virtueller Präfix, Basisordner) des tiefsten passenden Wurzelordners."""
+    best, best_len = ("", ROOT), -1
+    for name, real in [("", ROOT), *EXTRAS.items()]:
+        try:
+            inside = os.path.commonpath([full, real]) == real
+        except ValueError:
+            inside = False
+        if inside and len(real) > best_len:
+            best, best_len = (name, real), len(real)
+    return best
+
+
 def display(full: str) -> str:
-    r = os.path.relpath(full, ROOT)
-    return "" if r == "." else r
+    prefix, base = _owner(full)
+    r = os.path.relpath(full, base)
+    r = "" if r == "." else r
+    if prefix:
+        return f"{prefix}/{r}" if r else prefix
+    return r
+
+
+def is_root(full: str) -> bool:
+    return full in ALL_ROOTS
+
+
+def _extra_entries() -> list[str]:
+    """Erreichbare Zusatzordner (für die Anzeige in der Wurzel)."""
+    return [real for real in EXTRAS.values() if os.path.isdir(real)]
 
 
 def check_name(full: str) -> None:
@@ -236,24 +305,40 @@ def t_list_dir(path: str = "", recursive: bool = False, max_depth: int = 3,
         raise ToolError("Kein Ordner.")
     max_entries = max(1, min(int(max_entries), 5000))
     out, truncated = [], False
-    base_depth = base.rstrip("/").count("/")
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames
-                             if not d.startswith(".") and (include_done or d != DONE_DIR))
-        depth = dirpath.rstrip("/").count("/") - base_depth
-        items = [(d, True) for d in dirnames] + [(f, False) for f in sorted(filenames)
-                                                  if not f.startswith(".")]
-        for name, _ in items:
-            if pattern and not fnmatch.fnmatch(name.lower(), pattern.lower()):
-                continue
-            out.append(entry_info(os.path.join(dirpath, name)))
+    starts = [(base, 0)]
+    if base == ROOT:
+        starts += [(x, 1) for x in _extra_entries()]
+    for start, offset in starts:
+        if offset:  # Zusatzordner erscheint als Unterordner der Wurzel
+            if not pattern or fnmatch.fnmatch(os.path.basename(start).lower(), pattern.lower()):
+                out.append(entry_info(start))
             if len(out) >= max_entries:
                 truncated = True
                 break
+            if not recursive or 1 >= int(max_depth):
+                continue
+        base_depth = start.rstrip("/").count("/") - offset
+        for dirpath, dirnames, filenames in os.walk(start):
+            dirnames[:] = sorted(d for d in dirnames
+                                 if not d.startswith(".") and (include_done or d != DONE_DIR)
+                                 and not (dirpath == ROOT and any(
+                                     _norm_key(d) == _norm_key(n) for n in EXTRAS)))
+            depth = dirpath.rstrip("/").count("/") - base_depth
+            items = [(d, True) for d in dirnames] + [(f, False) for f in sorted(filenames)
+                                                      if not f.startswith(".")]
+            for name, _ in items:
+                if pattern and not fnmatch.fnmatch(name.lower(), pattern.lower()):
+                    continue
+                out.append(entry_info(os.path.join(dirpath, name)))
+                if len(out) >= max_entries:
+                    truncated = True
+                    break
+            if truncated:
+                break
+            if not recursive or depth + 1 >= int(max_depth):
+                dirnames[:] = []
         if truncated:
             break
-        if not recursive or depth + 1 >= int(max_depth):
-            dirnames[:] = []
     return {"folder": display(base), "entries": out, "truncated": truncated}
 
 
@@ -264,14 +349,22 @@ def t_search(query: str, path: str = "", max_results: int = 200,
     if not q:
         raise ToolError("Suchbegriff fehlt.")
     hits = []
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in dirnames
-                       if not d.startswith(".") and (include_done or d != DONE_DIR)]
-        for name in dirnames + filenames:
+    starts = [base] + (_extra_entries() if base == ROOT else [])
+    for start in starts:
+        if start != base:
+            name = os.path.basename(start)
             if q in name.lower() or fnmatch.fnmatch(name.lower(), q):
-                hits.append(entry_info(os.path.join(dirpath, name)))
-                if len(hits) >= int(max_results):
-                    return {"results": hits, "truncated": True}
+                hits.append(entry_info(start))
+        for dirpath, dirnames, filenames in os.walk(start):
+            dirnames[:] = [d for d in dirnames
+                           if not d.startswith(".") and (include_done or d != DONE_DIR)
+                           and not (dirpath == ROOT and any(
+                               _norm_key(d) == _norm_key(n) for n in EXTRAS))]
+            for name in dirnames + filenames:
+                if q in name.lower() or fnmatch.fnmatch(name.lower(), q):
+                    hits.append(entry_info(os.path.join(dirpath, name)))
+                    if len(hits) >= int(max_results):
+                        return {"results": hits, "truncated": True}
     return {"results": hits, "truncated": False}
 
 
@@ -442,7 +535,7 @@ def _prepare_dst(src_full: str, destination: str, create_dirs: bool) -> str:
     if os.path.isdir(dst):  # Ziel ist ein Ordner -> Name beibehalten
         dst = os.path.join(dst, os.path.basename(src_full))
     check_name(dst)
-    if dst == ROOT or src_full == ROOT:
+    if is_root(dst) or is_root(src_full):
         raise ToolError("Der Wurzelordner kann nicht verschoben werden.")
     if os.path.isdir(src_full) and (dst + "/").startswith(src_full + "/"):
         raise ToolError("Ordner kann nicht in sich selbst verschoben werden.")
@@ -456,10 +549,22 @@ def _prepare_dst(src_full: str, destination: str, create_dirs: bool) -> str:
     return dst
 
 
+def _rename(src: str, dst: str) -> None:
+    """Umbenennen; über Dateisystemgrenzen (z. B. Scans -> JWR) kopieren."""
+    try:
+        os.rename(src, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        if os.path.exists(dst):
+            raise ToolError("Ziel existiert bereits.") from e
+        shutil.move(src, dst)
+
+
 def t_move(source: str, destination: str, create_dirs: bool = True) -> dict:
     src = resolve(source)
     dst = _prepare_dst(src, destination, create_dirs)
-    os.rename(src, dst)
+    _rename(src, dst)
     audit("move", source=display(src), destination=display(dst))
     return {"ok": True, "source": display(src), "destination": display(dst)}
 
@@ -495,14 +600,14 @@ def t_make_dir(path: str) -> dict:
 
 def t_mark_done(path: str) -> dict:
     src = resolve(path)
-    if src == ROOT:
+    if is_root(src):
         raise ToolError("Der Wurzelordner kann nicht als erledigt markiert werden.")
     if DONE_DIR in Path(display(src)).parts[:-1]:
         raise ToolError("Liegt bereits in einem _erledigt-Ordner.")
     done = os.path.join(os.path.dirname(src), DONE_DIR)
     os.makedirs(done, exist_ok=True)
     dst = unique_target(os.path.join(done, os.path.basename(src)))
-    os.rename(src, dst)
+    _rename(src, dst)
     audit("mark_done", source=display(src), destination=display(dst))
     return {"ok": True, "source": display(src), "destination": display(dst)}
 
@@ -510,8 +615,9 @@ def t_mark_done(path: str) -> dict:
 S = {"type": "string"}
 I = {"type": "integer"}
 B = {"type": "boolean"}
+EXTRA_HINT = "".join(f" Zusatzordner '{n}' über '{n}/...'." for n in EXTRAS)
 PATH_HINT = ("Pfad relativ zum Ordner 'JWR Immobilien GbR', z. B. "
-             "'Bestand/00_Eingang/rechnung.pdf'. Leer = Wurzel.")
+             "'Bestand/00_Eingang/rechnung.pdf'. Leer = Wurzel." + EXTRA_HINT)
 
 TOOLS = {
     "list_dir": (t_list_dir, "Ordnerinhalt auflisten (Dateien mit Größe und Änderungsdatum). "
@@ -600,7 +706,8 @@ def call_tool(name: str, args: dict) -> dict:
 INSTRUCTIONS = (
     "Dateizugriff auf die Ablage 'JWR Immobilien GbR' (WD MyCloud über Home Assistant). "
     "Alle Pfade sind relativ zu diesem Ordner (z. B. 'Bestand/00_Eingang'). "
-    "Löschen und Überschreiben sind nicht möglich; Erledigtes mit mark_done nach '_erledigt' "
+    + "".join(f"Der MyCloud-Ordner '{n}' ist zusätzlich als '{n}/...' erreichbar. " for n in EXTRAS)
+    + "Löschen und Überschreiben sind nicht möglich; Erledigtes mit mark_done nach '_erledigt' "
     "verschieben. PDFs: read_text für Text, render_pdf_page für Scans, read_bytes für Rohdaten."
 )
 
@@ -680,7 +787,9 @@ async def mcp_other(request: web.Request) -> web.Response:
 
 
 async def health(request: web.Request) -> web.Response:
-    return web.json_response({"ok": True, "root_available": os.path.isdir(ROOT), "version": VERSION})
+    return web.json_response({"ok": True, "root_available": os.path.isdir(ROOT),
+                              "extra_folders": {n: os.path.isdir(p) for n, p in EXTRAS.items()},
+                              "version": VERSION})
 
 
 def main() -> None:
@@ -689,6 +798,8 @@ def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     secrets = bootstrap.load_secrets(DATA_DIR, rotate=OPTS["rotate_secret"])
     LOG.info("JWR Dateien MCP %s – Wurzel: %s (erreichbar: %s)", VERSION, ROOT, os.path.isdir(ROOT))
+    for n, p in EXTRAS.items():
+        LOG.info("Zusatzordner '%s': %s (erreichbar: %s)", n, p, os.path.isdir(p))
     if os.environ.get("JWR_SKIP_BOOTSTRAP") != "1":
         bootstrap.start_background(OPTS, secrets)
     app = web.Application(client_max_size=40 * 1024 * 1024)

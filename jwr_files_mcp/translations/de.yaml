@@ -2,6 +2,9 @@ configuration:
   root:
     name: Freigegebener Ordner
     description: Nur dieser Ordner (und Unterordner) ist für Claude erreichbar.
+  extra_folders:
+    name: Zusatzordner
+    description: Weitere Ordner der MyCloud, die Claude zusätzlich sieht. Jeder erscheint als Unterordner mit seinem Namen, z. B. /media/WDMycloud/Scans als „Scans/…“. Es gelten dieselben Regeln (kein Löschen, kein Überschreiben).
   external_url:
     name: Externe Home-Assistant-Adresse
     description: Öffentliche HTTPS-Adresse von Home Assistant ohne Port, z. B. https://meinhaus.duckdns.org. Wird nur für die Anzeige der Connector-URL im Log genutzt.

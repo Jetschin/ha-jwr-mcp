@@ -1,11 +1,14 @@
 # JWR Dateien MCP
 
-MCP-Server für Claude mit Dateizugriff auf **genau einen Ordner** der MyCloud:
+MCP-Server für Claude mit Dateizugriff auf **einen Hauptordner** der MyCloud:
 `/media/WDMycloud/JWR Immobilien GbR` (Netzwerkspeicher mit Verwendung „Medien“).
+
+Zusätzlich lassen sich unter **Zusatzordner** (`extra_folders`) weitere MyCloud-Ordner freigeben.
+Voreingestellt ist `/media/WDMycloud/Scans`; Claude sieht ihn als Unterordner `Scans/…`.
 
 ## Sicherheit
 
-- Zugriff nur unterhalb des freigegebenen Ordners (auch Symlinks und `..` werden geprüft).
+- Zugriff nur unterhalb des Hauptordners und der Zusatzordner (auch Symlinks und `..` werden geprüft).
 - **Kein Löschen, kein Überschreiben.** Erledigtes wird mit `mark_done` nach `_erledigt` im selben Ordner verschoben.
 - Kein offener Port: Das Add-on ist nur im internen Home-Assistant-Netz erreichbar. Von außen läuft der Zugriff über einen HA-Webhook mit 100-stelliger Zufalls-ID (Integration „JWR MCP Bridge“, installiert das Add-on selbst).
 - Zweiter Schlüssel: Ist `client_key` gesetzt, verlangt die Brücke zusätzlich den Header `x-api-key` mit genau diesem Wert. Ohne ihn antwortet sie wie bei einem unbekannten Webhook. Der Schlüssel wird nicht geloggt.
