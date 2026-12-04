@@ -136,15 +136,33 @@ def _split_extra(rel: str) -> tuple[str, str]:
     return ROOT, rel
 
 
+def _apply_alias(rel: str) -> str:
+    """Bekannte Präfixe (Mac-/HA-Pfad, Ordnername) auf relative Pfade abbilden.
+
+    Erst wird der Pfad wie übergeben geprüft (absolute Aliase), danach ohne
+    führende "/" bzw. "./" – so wird auch "/JWR Immobilien GbR/…" erkannt.
+    Verglichen wird unabhängig von Unicode-Form (NFC/NFD) und Groß-/Kleinschreibung.
+    """
+    stripped = rel
+    while stripped.startswith(("/", "./")):
+        stripped = stripped[1:] if stripped.startswith("/") else stripped[2:]
+    for cand in (rel, stripped):
+        key = _norm_key(cand)
+        for a, repl in ALIASES:
+            ak = _norm_key(a)
+            if key == ak or key.startswith(ak + "/"):
+                # Länge über NFC bestimmen, damit NFD-Eingaben korrekt geschnitten werden
+                nfc = unicodedata.normalize("NFC", cand)
+                return repl + nfc[len(unicodedata.normalize("NFC", a)):]
+    return rel
+
+
 def resolve(rel: str | None, must_exist: bool = True) -> str:
     """Pfad (relativ zum Wurzelordner) sicher auflösen."""
     rel = (rel or "").strip().replace("\\", "/")
     if "\x00" in rel:
         raise ToolError("Ungültiger Pfad.")
-    for a, repl in ALIASES:
-        if rel == a or rel.startswith(a + "/"):
-            rel = repl + rel[len(a):]
-            break
+    rel = _apply_alias(rel)
     rel = rel.lstrip("/")
     base, rel = _split_extra(rel)
     root_available(base)

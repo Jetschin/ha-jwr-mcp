@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.2.1
+- Pfade, die mit dem Ordnernamen beginnen, werden jetzt auch mit führendem `/` oder `./` erkannt (z. B. `/JWR Immobilien GbR/Bestand/…`). Vorher wurde das Präfix nur ohne Schrägstrich abgeschnitten und der Pfad lief ins Leere. Der Vergleich ignoriert außerdem Groß-/Kleinschreibung und Unicode-Form.
+
 ## 1.2.0
 - Neue Option `extra_folders`: zusätzliche MyCloud-Ordner freigeben. Voreingestellt ist `/media/WDMycloud/Scans`, erreichbar als `Scans/…`.
 - Der Zusatzordner erscheint in `list_dir` und `search` der Wurzel; `move`/`copy` funktionieren zwischen Scans und JWR-Ablage (z. B. Scan nach `Bestand/00_Eingang` einsortieren).
